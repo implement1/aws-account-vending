@@ -1,0 +1,57 @@
+name: Account Baseline
+on:
+  push:
+    branches: [main]
+    paths: ['accounts/*/_global/account-baseline/**']
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.ACCOUNT_VENDING_ROLE_ARN }}
+          aws-region: us-east-1
+          role-session-name: baseline-mgmt
+
+      - name: Detect changed account dirs
+        id: changed
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            files=$(git diff --name-only "${{ github.event.before }}" "${{ github.sha }}")
+          else
+            files=$(find accounts -name terragrunt.hcl)
+          fi
+          dirs=$(echo "$files" | grep -oE 'accounts/[^/]+/_global/account-baseline' | sort -u | jq -R . | jq -cs .)
+          echo "dirs=$dirs" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+
+      - name: Assume child role + apply baseline (per account)
+        env:
+          DIRS: ${{ steps.changed.outputs.dirs }}
+        run: |
+          pip install pyyaml
+          for dir in $(echo "$DIRS" | jq -r '.[]'); do
+            name=$(echo "$dir" | cut -d/ -f2)
+            child_id=$(python -c "import yaml; print(yaml.safe_load(open('accounts/accounts.yml'))['$name']['account_id'])")
+            echo "== baselining $name ($child_id) in $dir =="
+            creds=$(aws sts assume-role \
+              --role-arn "arn:aws:iam::$child_id:role/OrganizationAccountAccessRole" \
+              --role-session-name baseline-$name)
+            export AWS_ACCESS_KEY_ID=$(echo "$creds" | jq -r .Credentials.AccessKeyId)
+            export AWS_SECRET_ACCESS_KEY=$(echo "$creds" | jq -r .Credentials.SecretAccessKey)
+            export AWS_SESSION_TOKEN=$(echo "$creds" | jq -r .Credentials.SessionToken)
+            cd "$dir"
+            terraform init
+            terraform apply -auto-approve
+            cd -
+          done

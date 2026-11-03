@@ -1,0 +1,21 @@
+# Account request — one file per account. Opening a PR that adds this file
+# proposes the account; merging it vends the account via Terraform.
+
+account_name: platform-dev            # AWS account name (also the PR slug)
+account_email: platform-dev@example.com  # unique email for the new account
+organizational_unit: workloads        # OU to place the account in
+aws_region: us-east-1                 # home region for the baseline
+account_family: platform              # groups the follow-up baseline PR
+
+tags:
+  Team: platform
+  Environment: dev
+  CostCenter: eng-platform
+
+# Baseline toggles — what the generated baseline applies in the child account
+create_vpc: false                     # vend a default app VPC in the account
+enable_cloudtrail: true
+enable_guardduty: true
+enable_config: true
+remove_default_vpc: true
+iam_password_policy: strict

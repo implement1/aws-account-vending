@@ -1,0 +1,129 @@
+name: Vend AWS Account
+on:
+  push:
+    branches: [main]
+    paths: ['accounts/_requests/*.yml']
+  workflow_dispatch:
+    inputs:
+      plan_only:
+        type: boolean
+        default: true
+
+permissions:
+  id-token: write   # OIDC — zero stored AWS creds
+  contents: write
+  pull-requests: write
+
+env:
+  BOILERPLATE_VERSION: v0.5.16
+
+jobs:
+  vend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.ACCOUNT_VENDING_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+
+      - name: Parse account requests into tfvars
+        run: |
+          pip install pyyaml
+          python - <<'PY'
+          import yaml, json, glob, os
+          reqs = {}
+          for f in glob.glob('accounts/_requests/*.yml'):
+              r = yaml.safe_load(open(f))
+              reqs[r['account_name']] = r
+          path = os.path.abspath('requests.auto.tfvars.json')
+          json.dump({'account_requests': reqs}, open(path, 'w'))
+          print('requests:', list(reqs))
+          PY
+
+      - uses: hashicorp/setup-terraform@v3
+
+      - name: Terraform plan
+        working-directory: terraform/account-factory
+        run: |
+          terraform init
+          terraform plan -out=plan.tfplan -var-file="${{ github.workspace }}/requests.auto.tfvars.json"
+
+      - name: Terraform apply (vend accounts)
+        if: github.event_name == 'push' || inputs.plan_only == false
+        working-directory: terraform/account-factory
+        run: terraform apply -auto-approve plan.tfplan
+
+      - name: Read vended account IDs + update registry
+        id: ids
+        if: github.event_name == 'push' || inputs.plan_only == false
+        working-directory: terraform/account-factory
+        run: |
+          terraform output -json vended_account_ids > "${{ github.workspace }}/vended.json"
+          cd "${{ github.workspace }}"
+          pip install pyyaml
+          python - <<'PY'
+          import yaml, json, glob
+          ids = json.load(open('vended.json'))
+          reg = yaml.safe_load(open('accounts/accounts.yml')) or {}
+          for f in glob.glob('accounts/_requests/*.yml'):
+              r = yaml.safe_load(open(f))
+              name = r['account_name']
+              if name in ids:
+                  reg[name] = {
+                      'account_id': ids[name],
+                      'ou': r['organizational_unit'],
+                      'status': 'vended',
+                  }
+          yaml.safe_dump(reg, open('accounts/accounts.yml', 'w'))
+          print(yaml.safe_dump(reg))
+          PY
+
+      - name: Install boilerplate CLI
+        if: github.event_name == 'push' || inputs.plan_only == false
+        run: |
+          curl -Ls "https://github.com/gruntwork-io/boilerplate/releases/download/${BOILERPLATE_VERSION}/boilerplate_linux_amd64" -o boilerplate
+          chmod +x boilerplate
+          ./boilerplate --version
+
+      - name: Generate baseline terragrunt for each vended account
+        if: github.event_name == 'push' || inputs.plan_only == false
+        run: |
+          pip install pyyaml
+          python - <<'PY'
+          import yaml, json, glob, subprocess
+          ids = json.load(open('vended.json'))
+          for f in glob.glob('accounts/_requests/*.yml'):
+              r = yaml.safe_load(open(f))
+              name = r['account_name']
+              if name not in ids:
+                  continue
+              out = f'accounts/{name}/_global/account-baseline'
+              subprocess.run([
+                  './boilerplate',
+                  '--template-url', './boilerplate/account-baseline',
+                  '--output-folder', out,
+                  '--var', f'AccountName={name}',
+                  '--var', f'AwsRegion={r["aws_region"]}',
+                  '--var', f'EnableGuardDuty={str(r["enable_guardduty"]).lower()}',
+                  '--var', f'EnableConfig={str(r["enable_config"]).lower()}',
+                  '--var', f'DefaultTags={json.dumps(r.get("tags", {}))}',
+                  '--non-interactive',
+              ], check=True)
+          PY
+
+      - name: Open baseline PR
+        if: github.event_name == 'push' || inputs.plan_only == false
+        uses: peter-evans/create-pull-request@v6
+        with:
+          branch: enhancement/account-baseline
+          commit-message: "Generate account baseline for vended account(s)"
+          title: "Account baseline for vended account(s)"
+          body: |
+            Baseline terragrunt generated for newly vended account(s).
+            Merge to apply via the `account-baseline` workflow — it assumes
+            `OrganizationAccountAccessRole` in each child account.

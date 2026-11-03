@@ -1,0 +1,16 @@
+variables:
+  - name: AccountName
+    type: string
+  - name: AwsRegion
+    type: string
+  - name: EnableGuardDuty
+    type: bool
+    default: true
+  - name: EnableConfig
+    type: bool
+    default: true
+  - name: DefaultTags
+    type: map
+    default: {}
+
+dependencies: []
